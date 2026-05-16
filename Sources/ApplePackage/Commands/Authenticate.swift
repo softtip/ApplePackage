@@ -44,49 +44,58 @@ public enum Authenticator {
         var cookies: [Cookie] = cookies
         var storeFront = ""
         var pod: String?
-        var currentAttempt = 1
+        var attempt = 1
         var redirectAttempt = 0
         var lastError: Error?
 
-        while currentAttempt <= 2, redirectAttempt <= 3 {
-            defer { currentAttempt += 1 }
+        // Mirror ipatool's login loop: the request must carry the real attempt
+        // counter starting at 1 and increment per try. The previous code hard
+        // coded attempt=2 for the code-bearing request; Apple's WebObjects
+        // auth action returned a non-plist body for that request, which
+        // surfaced as a misleading "data couldn't be read" plist parse error
+        // right after the user entered a valid 2FA code.
+        while attempt <= 4, redirectAttempt <= 3 {
+            let result: LoginResponse
             do {
                 let request = try makeRequest(
                     endpoint: requestEndpoint,
                     email: email,
                     password: password,
                     code: code,
+                    attempt: attempt,
                     cookies: cookies,
                     deviceIdentifier: deviceIdentifier
                 )
                 let response = try await client.execute(request: request).get()
-                let result = try parseResponse(
+                result = try parseResponse(
                     response,
                     email: email,
                     password: password,
                     code: code,
+                    attempt: attempt,
                     cookies: &cookies,
                     storeFront: &storeFront,
                     pod: &pod
                 )
-                switch result {
-                case let .success(account):
-                    return account
-                case let .redirect(uRL):
-                    requestEndpoint = uRL
-                    currentAttempt -= 1 // allow one more attempt when redirect
-                    redirectAttempt += 1
-                    continue
-                case .codeRequired:
-                    currentAttempt += 65535 // stop attempts
-                    try ensureFailed(Strings.authRequiresVerificationCode)
-                case .retry:
-                    continue
-                case let .failure(string):
-                    try ensureFailed("\(Strings.authFailed): \(string)")
-                }
             } catch {
                 lastError = error
+                attempt += 1
+                continue
+            }
+            switch result {
+            case let .success(account):
+                return account
+            case let .redirect(uRL):
+                requestEndpoint = uRL
+                redirectAttempt += 1
+                continue
+            case .codeRequired:
+                try ensureFailed(Strings.authRequiresVerificationCode)
+            case .retry:
+                attempt += 1
+                continue
+            case let .failure(string):
+                try ensureFailed("\(Strings.authFailed): \(string)")
             }
         }
 
@@ -122,12 +131,13 @@ public enum Authenticator {
         email: String,
         password: String,
         code: String,
+        attempt: Int,
         cookies: [Cookie],
         deviceIdentifier: String
     ) throws -> HTTPClient.Request {
         let parameters: [String: String] = [
             "appleId": email,
-            "attempt": "\(code.isEmpty ? "4" : "2")",
+            "attempt": "\(attempt)",
             "guid": deviceIdentifier,
             "password": "\(password)\(code)",
             "rmp": "0",
@@ -159,6 +169,7 @@ public enum Authenticator {
         email: String,
         password: String,
         code: String,
+        attempt: Int,
         cookies: inout [Cookie],
         storeFront: inout String,
         pod: inout String?
@@ -201,12 +212,31 @@ public enum Authenticator {
             return .failure("response body is empty (code: \(response.status.code))")
         }
 
-        let listItem = try PropertyListSerialization.propertyList(
-            from: data,
-            options: [],
-            format: nil
-        )
-        let dic = try (listItem as? [String: Any]).get(Strings.responseNotDictionary)
+        let listItem: Any
+        do {
+            listItem = try PropertyListSerialization.propertyList(
+                from: data,
+                options: [],
+                format: nil
+            )
+        } catch {
+            // Apple returned a non-plist body (HTML error page, throttling
+            // notice, etc.). Surface the real HTTP status and a snippet
+            // instead of an opaque "data couldn't be read" error.
+            let snippet = String(data: data.prefix(512), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? "<non-text body, \(data.count) bytes>"
+            return .failure("unexpected response (HTTP \(response.status.code)): \(snippet)")
+        }
+        guard let dic = listItem as? [String: Any] else {
+            return .failure(Strings.responseNotDictionary)
+        }
+
+        // ipatool retries once when the first attempt reports invalid
+        // credentials (-5000); Apple sometimes returns this transiently.
+        if let failureType = dic["failureType"] as? String, failureType == "-5000", attempt == 1 {
+            return .retry
+        }
 
         if let failureType = dic["failureType"] as? String,
            failureType.isEmpty,
@@ -219,6 +249,17 @@ public enum Authenticator {
 
         if let failureType = dic["failureType"] as? String, failureType == "5005" {
             return .failure(Strings.invalid2FACode)
+        }
+
+        // ipatool treats any other non-empty failureType as a hard failure
+        // (loop stops). Returning .failure here — instead of falling through
+        // to the accountInfo throw that the outer catch would retry — avoids
+        // hammering Apple's auth endpoint with bad credentials, which can get
+        // the account locked.
+        if let failureType = dic["failureType"] as? String, !failureType.isEmpty {
+            let message = (dic["dialog"] as? [String: Any])?["explanation"] as? String
+                ?? (dic["customerMessage"] as? String)
+            return .failure(message ?? "\(Strings.authFailed) (failureType: \(failureType))")
         }
 
         let failureMessage = (dic["dialog"] as? [String: Any])?["explanation"] as? String ?? (dic["customerMessage"] as? String)
